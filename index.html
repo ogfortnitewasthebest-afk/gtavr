@@ -1,0 +1,612 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+<title>GTA VR Sandbox</title>
+<style>
+  body { margin: 0; overflow: hidden; background: #87ceeb; font-family: system-ui; }
+  #hint { position: fixed; top: 12px; left: 12px; color: #fff; text-shadow: 0 0 6px #000; z-index: 10; font-size: 14px; pointer-events: none; }
+</style>
+</head>
+<body>
+<div id="hint">GTA VR Sandbox — Left stick: move · Right trigger: shoot · Right stick: snap turn · Grip near car: drive</div>
+
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+    "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/",
+    "cannon-es": "https://unpkg.com/cannon-es@0.20.0/dist/cannon-es.js"
+  }
+}
+</script>
+
+<script type="module">
+import * as THREE from 'three';
+import { XRButton } from 'three/addons/webxr/XRButton.js';
+import * as CANNON from 'cannon-es';
+
+// ---------- RENDERER ----------
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.xr.enabled = true;
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+document.body.appendChild(renderer.domElement);
+
+// ---------- SCENE ----------
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x87ceeb);
+scene.fog = new THREE.Fog(0x87ceeb, 40, 120);
+
+const camera = new THREE.PerspectiveCamera(70, window.innerWidth / window.innerHeight, 0.1, 300);
+
+const hemi = new THREE.HemisphereLight(0xffffff, 0x444444, 1.1);
+scene.add(hemi);
+const sun = new THREE.DirectionalLight(0xffffff, 2.2);
+sun.position.set(15, 30, 10);
+sun.castShadow = true;
+sun.shadow.mapSize.set(1024, 1024);
+Object.assign(sun.shadow.camera, { left: -25, right: 25, top: 25, bottom: -25, near: 1, far: 60 });
+scene.add(sun);
+scene.add(sun.target);
+
+// ---------- PHYSICS ----------
+const world = new CANNON.World({ gravity: new CANNON.Vec3(0, -9.82, 0) });
+world.broadphase = new CANNON.SAPBroadphase(world);
+world.allowSleep = true;
+world.defaultContactMaterial.friction = 0.5;
+world.defaultContactMaterial.restitution = 0.1;
+
+// Ground
+const groundShape = new CANNON.Plane();
+const groundBody = new CANNON.Body({ mass: 0, shape: groundShape });
+groundBody.quaternion.setFromAxisAngle(new CANNON.Vec3(1, 0, 0), -Math.PI / 2);
+world.addBody(groundBody);
+
+const groundMesh = new THREE.Mesh(
+  new THREE.PlaneGeometry(300, 300),
+  new THREE.MeshStandardMaterial({ color: 0x3a7a3a })
+);
+groundMesh.rotation.x = -Math.PI / 2;
+groundMesh.receiveShadow = true;
+scene.add(groundMesh);
+
+const roadMesh = new THREE.Mesh(
+  new THREE.PlaneGeometry(300, 12),
+  new THREE.MeshStandardMaterial({ color: 0x2b2b2b })
+);
+roadMesh.rotation.x = -Math.PI / 2;
+roadMesh.position.y = 0.01;
+roadMesh.receiveShadow = true;
+scene.add(roadMesh);
+
+// ---------- XR RIG ----------
+const rig = new THREE.Group();
+scene.add(rig);
+rig.add(camera);
+camera.position.set(0, 1.6, 0);
+
+const controllerL = renderer.xr.getController(0);
+const controllerR = renderer.xr.getController(1);
+rig.add(controllerL, controllerR);
+
+function addHandVisual(c) {
+  const m = new THREE.Mesh(
+    new THREE.BoxGeometry(0.05, 0.05, 0.09),
+    new THREE.MeshStandardMaterial({ color: 0x222222 })
+  );
+  c.add(m);
+}
+addHandVisual(controllerL);
+addHandVisual(controllerR);
+
+// Gun visual
+const gun = new THREE.Group();
+gun.add(new THREE.Mesh(
+  new THREE.BoxGeometry(0.04, 0.06, 0.24),
+  new THREE.MeshStandardMaterial({ color: 0x444444, metalness: 0.8, roughness: 0.3 })
+));
+gun.position.set(0, -0.02, -0.06);
+controllerR.add(gun);
+
+// ---------- INPUT ----------
+let xrSession = null;
+renderer.xr.addEventListener('sessionstart', () => {
+  xrSession = renderer.xr.getSession();
+});
+renderer.xr.addEventListener('sessionend', () => { xrSession = null; });
+
+function gamepad(hand) {
+  if (!xrSession) return null;
+  for (const s of xrSession.inputSources) {
+    if (s.handedness === hand && s.gamepad) return s.gamepad;
+  }
+  return null;
+}
+
+// Keyboard fallback (desktop preview)
+const keys = {};
+addEventListener('keydown', e => keys[e.code] = true);
+addEventListener('keyup', e => keys[e.code] = false);
+
+// ---------- STATE ----------
+let score = 0, wantedLevel = 0, wantedTimer = 0;
+const WANTED_DECAY = 20;
+let lastTrigger = false, shootCooldown = 0;
+let lastRx = 0;
+
+// ---------- HUD (left wrist canvas) ----------
+const hudCanvas = document.createElement('canvas');
+hudCanvas.width = 512; hudCanvas.height = 256;
+const hctx = hudCanvas.getContext('2d');
+const hudTex = new THREE.CanvasTexture(hudCanvas);
+const hudMesh = new THREE.Mesh(
+  new THREE.PlaneGeometry(0.16, 0.08),
+  new THREE.MeshBasicMaterial({ map: hudTex, transparent: true })
+);
+hudMesh.position.set(0, 0.06, -0.09);
+hudMesh.rotation.x = -0.35;
+controllerL.add(hudMesh);
+
+function updateHUD() {
+  hctx.clearRect(0, 0, 512, 256);
+  hctx.fillStyle = 'rgba(0,0,0,0.75)';
+  hctx.fillRect(0, 0, 512, 256);
+  hctx.fillStyle = '#00ff88';
+  hctx.font = 'bold 64px monospace';
+  hctx.fillText('$' + score, 20, 84);
+  hctx.fillStyle = '#ffcc00';
+  hctx.font = 'bold 52px monospace';
+  hctx.fillText('★'.repeat(wantedLevel) || '—', 20, 154);
+  hctx.fillStyle = '#999';
+  hctx.font = '22px monospace';
+  hctx.fillText('L:move  R:shoot/turn', 20, 214);
+  hudTex.needsUpdate = true;
+}
+updateHUD();
+
+// ---------- SCORE POPUPS ----------
+const popups = [];
+function spawnPopup(pos, amount) {
+  const c = document.createElement('canvas');
+  c.width = 256; c.height = 128;
+  const x = c.getContext('2d');
+  x.font = 'bold 80px monospace';
+  x.textAlign = 'center';
+  x.lineWidth = 8;
+  x.strokeStyle = '#000';
+  x.strokeText('+' + amount, 128, 84);
+  x.fillStyle = '#00ff88';
+  x.fillText('+' + amount, 128, 84);
+  const t = new THREE.CanvasTexture(c);
+  const s = new THREE.Sprite(new THREE.SpriteMaterial({ map: t, transparent: true, depthTest: false }));
+  s.position.copy(pos); s.position.y += 0.35;
+  s.scale.set(0.6, 0.3, 1);
+  scene.add(s);
+  popups.push({ s, t, life: 0, max: 1.2 });
+}
+
+// ---------- RAGDOLL ----------
+const ragdolls = [];
+const MAX_RAGDOLLS = 8;
+
+function createRagdoll(origin) {
+  const parts = {}, bodies = [], meshes = [], constraints = [];
+  const cloth = new THREE.MeshStandardMaterial({ color: 0x2a5fbf });
+  const pants = new THREE.MeshStandardMaterial({ color: 0x222244 });
+  const skin  = new THREE.MeshStandardMaterial({ color: 0xf0c090 });
+
+  function part(name, cShape, tGeo, mat, off, mass) {
+    const body = new CANNON.Body({ mass, shape: cShape });
+    body.position.set(origin.x + off[0], origin.y + off[1], origin.z + off[2]);
+    body.angularDamping = 0.3; body.linearDamping = 0.01;
+    world.addBody(body); bodies.push(body);
+    const mesh = new THREE.Mesh(tGeo, mat);
+    mesh.castShadow = true;
+    mesh.position.copy(body.position);
+    scene.add(mesh); meshes.push(mesh);
+    parts[name] = { body, mesh };
+    return body;
+  }
+
+  const torso = part('torso', new CANNON.Box(new CANNON.Vec3(0.15, 0.25, 0.1)),
+    new THREE.BoxGeometry(0.3, 0.5, 0.2), cloth, [0, 1.2, 0], 15);
+  const head  = part('head',  new CANNON.Sphere(0.12),
+    new THREE.SphereGeometry(0.12, 12, 8), skin, [0, 1.57, 0], 4);
+  const rArm  = part('rArm',  new CANNON.Cylinder(0.06, 0.06, 0.6, 8),
+    new THREE.CylinderGeometry(0.06, 0.06, 0.6, 8), cloth, [0.15, 1.1, 0], 3);
+  const lArm  = part('lArm',  new CANNON.Cylinder(0.06, 0.06, 0.6, 8),
+    new THREE.CylinderGeometry(0.06, 0.06, 0.6, 8), cloth, [-0.15, 1.1, 0], 3);
+  const rLeg  = part('rLeg',  new CANNON.Cylinder(0.08, 0.08, 0.9, 8),
+    new THREE.CylinderGeometry(0.08, 0.08, 0.9, 8), pants, [0.1, 0.45, 0], 6);
+  const lLeg  = part('lLeg',  new CANNON.Cylinder(0.08, 0.08, 0.9, 8),
+    new THREE.CylinderGeometry(0.08, 0.08, 0.9, 8), pants, [-0.1, 0.45, 0], 6);
+
+  function joint(a, pa, b, pb) {
+    const c = new CANNON.PointToPointConstraint(a, pa, b, pb);
+    world.addConstraint(c);
+    constraints.push(c);
+  }
+  joint(torso, new CANNON.Vec3(0, 0.25, 0), head, new CANNON.Vec3(0, -0.12, 0));
+  joint(torso, new CANNON.Vec3(0.15, 0.2, 0), rArm, new CANNON.Vec3(0, 0.3, 0));
+  joint(torso, new CANNON.Vec3(-0.15, 0.2, 0), lArm, new CANNON.Vec3(0, 0.3, 0));
+  joint(torso, new CANNON.Vec3(0.1, -0.3, 0), rLeg, new CANNON.Vec3(0, 0.45, 0));
+  joint(torso, new CANNON.Vec3(-0.1, -0.3, 0), lLeg, new CANNON.Vec3(0, 0.45, 0));
+
+  const rd = {
+    parts, bodies, meshes, constraints, age: 0,
+    destroy() {
+      meshes.forEach(m => scene.remove(m));
+      bodies.forEach(b => world.removeBody(b));
+      constraints.forEach(c => world.removeConstraint(c));
+    },
+    impulseAt(point, dir) {
+      let best = null, bestD = Infinity;
+      for (const b of bodies) {
+        const dx = b.position.x - point.x, dy = b.position.y - point.y, dz = b.position.z - point.z;
+        const d = dx * dx + dy * dy + dz * dz;
+        if (d < bestD) { bestD = d; best = b; }
+      }
+      if (best) {
+        const rel = new CANNON.Vec3(point.x - best.position.x, point.y - best.position.y, point.z - best.position.z);
+        best.applyImpulse(new CANNON.Vec3(dir.x, dir.y, dir.z), rel);
+        best.wakeUp();
+      }
+    }
+  };
+  ragdolls.push(rd);
+  if (ragdolls.length > MAX_RAGDOLLS) { ragdolls[0].destroy(); ragdolls.shift(); }
+  return rd;
+}
+
+// ---------- NPC ----------
+const NPC_POINTS = [
+  [3, 0, -5], [-4, 0, -8], [5, 0, -12], [-3, 0, -15], [0, 0, -20]
+];
+const npcs = [];
+
+class NPC {
+  constructor(pos) {
+    this.pos = pos.clone();
+    this.alive = true;
+    this.health = 30;
+
+    this.body = new CANNON.Body({ mass: 0, shape: new CANNON.Cylinder(0.25, 0.25, 1.7, 8) });
+    this.body.position.set(pos.x, pos.y + 0.85, pos.z);
+    this.body.type = CANNON.Body.STATIC;
+    world.addBody(this.body);
+
+    this.mesh = new THREE.Group();
+    const torso = new THREE.Mesh(
+      new THREE.CapsuleGeometry(0.25, 1.2, 4, 8),
+      new THREE.MeshStandardMaterial({ color: 0x2a5fbf })
+    );
+    torso.position.y = 0.85; torso.castShadow = true;
+    this.mesh.add(torso);
+    const head = new THREE.Mesh(
+      new THREE.SphereGeometry(0.15, 12, 8),
+      new THREE.MeshStandardMaterial({ color: 0xf0c090 })
+    );
+    head.position.y = 1.7; head.castShadow = true;
+    this.mesh.add(head);
+    this.mesh.position.copy(pos);
+    scene.add(this.mesh);
+
+    this.body.isNPC = true;
+    this.body.npc = this;
+    this.bob = Math.random() * Math.PI * 2;
+  }
+
+  update(dt) {
+    if (!this.alive) return;
+    this.bob += dt * 2;
+    this.mesh.position.y = this.pos.y + Math.sin(this.bob) * 0.02;
+  }
+
+  hit(point, dir) {
+    if (!this.alive) return;
+    this.health -= 20;
+    if (this.health <= 0) this.die(point, dir);
+  }
+
+  die(point, dir) {
+    this.alive = false;
+    world.removeBody(this.body);
+    scene.remove(this.mesh);
+
+    const rd = createRagdoll(this.pos);
+    rd.impulseAt(point, new CANNON.Vec3(dir.x * 15, dir.y * 15 + 5, dir.z * 15));
+
+    score += 50;
+    wantedLevel = Math.min(5, wantedLevel + 1);
+    wantedTimer = WANTED_DECAY;
+    spawnPopup(point, 50);
+    updateHUD();
+
+    const idx = npcs.indexOf(this);
+    if (idx >= 0) npcs.splice(idx, 1);
+
+    setTimeout(() => {
+      const p = NPC_POINTS[Math.floor(Math.random() * NPC_POINTS.length)];
+      npcs.push(new NPC(new THREE.Vector3(p[0], p[1], p[2])));
+    }, 8000);
+  }
+}
+
+NPC_POINTS.forEach(p => npcs.push(new NPC(new THREE.Vector3(p[0], p[1], p[2]))));
+
+// ---------- SHOOTING ----------
+function shoot() {
+  if (shootCooldown > 0) return;
+  shootCooldown = 0.15;
+
+  const origin = new THREE.Vector3();
+  const forward = new THREE.Vector3();
+  if (renderer.xr.isPresenting) {
+    controllerR.getWorldPosition(origin);
+    const q = new THREE.Quaternion();
+    controllerR.getWorldQuaternion(q);
+    forward.set(0, 0, -1).applyQuaternion(q).normalize();
+  } else {
+    camera.getWorldPosition(origin);
+    camera.getWorldDirection(forward).normalize();
+  }
+
+  const from = new CANNON.Vec3(origin.x, origin.y, origin.z);
+  const to = new CANNON.Vec3(origin.x + forward.x * 100, origin.y + forward.y * 100, origin.z + forward.z * 100);
+  const ray = new CANNON.Ray(from, to);
+  ray.intersectWorld(world, { mode: CANNON.Ray.CLOSEST, skipBackfaces: true });
+
+  // muzzle flash
+  const flash = new THREE.PointLight(0xffff88, 4, 3);
+  flash.position.copy(origin);
+  scene.add(flash);
+  setTimeout(() => scene.remove(flash), 50);
+
+  if (ray.result.hasHit) {
+    const hp = ray.result.hitPointWorld;
+    const point = new THREE.Vector3(hp.x, hp.y, hp.z);
+    const body = ray.result.body;
+    if (body && body.isNPC) {
+      body.npc.hit(point, forward);
+    } else if (body && body.mass > 0) {
+      const rel = new CANNON.Vec3(hp.x - body.position.x, hp.y - body.position.y, hp.z - body.position.z);
+      body.applyImpulse(new CANNON.Vec3(forward.x * 15, forward.y * 15, forward.z * 15), rel);
+      body.wakeUp();
+    }
+  }
+}
+
+// ---------- CAR ----------
+class Car {
+  constructor(pos) {
+    this.body = new CANNON.Body({ mass: 800, shape: new CANNON.Box(new CANNON.Vec3(0.9, 0.35, 1.8)) });
+    this.body.position.set(pos.x, 0.35, pos.z);
+    this.body.angularDamping = 0.6;
+    this.body.linearDamping = 0.05;
+    world.addBody(this.body);
+
+    this.mesh = new THREE.Group();
+    const bodyM = new THREE.Mesh(
+      new THREE.BoxGeometry(1.8, 0.7, 3.6),
+      new THREE.MeshStandardMaterial({ color: 0xcc3333, metalness: 0.5, roughness: 0.4 })
+    );
+    bodyM.castShadow = true; this.mesh.add(bodyM);
+    const cabin = new THREE.Mesh(
+      new THREE.BoxGeometry(1.6, 0.5, 1.8),
+      new THREE.MeshStandardMaterial({ color: 0x222222 })
+    );
+    cabin.position.set(0, 0.6, -0.1); cabin.castShadow = true; this.mesh.add(cabin);
+    const wheelGeo = new THREE.CylinderGeometry(0.35, 0.35, 0.2, 12);
+    const wheelMat = new THREE.MeshStandardMaterial({ color: 0x111111 });
+    [[-0.9, 0, 1.2], [0.9, 0, 1.2], [-0.9, 0, -1.2], [0.9, 0, -1.2]].forEach(p => {
+      const w = new THREE.Mesh(wheelGeo, wheelMat);
+      w.rotation.z = Math.PI / 2;
+      w.position.set(...p);
+      w.castShadow = true;
+      this.mesh.add(w);
+    });
+    scene.add(this.mesh);
+    this.driver = false;
+  }
+  update() {
+    this.mesh.position.copy(this.body.position);
+    this.mesh.quaternion.copy(this.body.quaternion);
+  }
+  drive(throttle, steer) {
+    const q = new THREE.Quaternion(this.body.quaternion.x, this.body.quaternion.y, this.body.quaternion.z, this.body.quaternion.w);
+    const fwd = new THREE.Vector3(0, 0, -1).applyQuaternion(q);
+    const speed = this.body.velocity.length();
+    if (speed < 25) {
+      this.body.applyForce(new CANNON.Vec3(fwd.x * throttle * 1200, 0, fwd.z * throttle * 1200), this.body.position);
+    }
+    if (Math.abs(speed) > 0.5) {
+      this.body.angularVelocity.y = steer * 1.6 * Math.sign(this.body.velocity.dot(new CANNON.Vec3(fwd.x, 0, fwd.z)));
+    } else {
+      this.body.angularVelocity.y *= 0.85;
+    }
+  }
+}
+const car = new Car(new THREE.Vector3(8, 0, -3));
+
+// ---------- MISSION ----------
+const PICKUP = new THREE.Vector3(-10, 0, -5);
+const DELIVER = new THREE.Vector3(15, 0, -20);
+let pkgMesh = null, pkgBody = null, carrying = false, held = null;
+
+function makeMarker(pos, color) {
+  const m = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.6, 0.6, 0.05, 16),
+    new THREE.MeshStandardMaterial({ color, emissive: color, transparent: true, opacity: 0.5 })
+  );
+  m.position.copy(pos); m.position.y = 0.03;
+  scene.add(m);
+  return m;
+}
+const pickupMarker = makeMarker(PICKUP, 0xffff00);
+const deliverMarker = makeMarker(DELIVER, 0x00ff00);
+
+function spawnPackage() {
+  pkgMesh = new THREE.Mesh(
+    new THREE.BoxGeometry(0.3, 0.3, 0.3),
+    new THREE.MeshStandardMaterial({ color: 0xffcc00, emissive: 0xaa8800 })
+  );
+  pkgMesh.position.set(PICKUP.x, 0.5, PICKUP.z);
+  pkgMesh.castShadow = true;
+  scene.add(pkgMesh);
+  pkgBody = new CANNON.Body({ mass: 5, shape: new CANNON.Box(new CANNON.Vec3(0.15, 0.15, 0.15)) });
+  pkgBody.position.set(PICKUP.x, 0.5, PICKUP.z);
+  world.addBody(pkgBody);
+}
+spawnPackage();
+
+// ---------- GAME LOOP ----------
+const clock = new THREE.Clock();
+
+function animate() {
+  const dt = Math.min(clock.getDelta(), 1 / 30);
+  const lp = gamepad('left'), rp = gamepad('right');
+
+  // desktop fallback
+  if (!renderer.xr.isPresenting) {
+    const sp = 5 * dt;
+    if (keys['KeyW']) rig.position.z -= sp;
+    if (keys['KeyS']) rig.position.z += sp;
+    if (keys['KeyA']) rig.position.x -= sp;
+    if (keys['KeyD']) rig.position.x += sp;
+    if (keys['Space']) shoot();
+  }
+
+  // locomotion
+  if (!car.driver && lp) {
+    const x = lp.axes[2] || 0, y = lp.axes[3] || 0;
+    const fwd = new THREE.Vector3(0, 0, -1).applyQuaternion(camera.quaternion);
+    fwd.y = 0; fwd.normalize();
+    const right = new THREE.Vector3(fwd.z, 0, -fwd.x);
+    rig.position.addScaledVector(fwd, -y * 3 * dt);
+    rig.position.addScaledVector(right, x * 3 * dt);
+  }
+
+  // snap turn (debounced)
+  if (!car.driver && rp) {
+    const rx = rp.axes[2] || 0;
+    if (Math.abs(rx) > 0.7 && Math.abs(lastRx) <= 0.7) {
+      rig.rotation.y -= Math.sign(rx) * Math.PI / 6;
+    }
+    lastRx = rx;
+  }
+
+  // shooting
+  if (rp) {
+    const trig = rp.buttons[0]?.value || 0;
+    if (trig > 0.5 && !lastTrigger) shoot();
+    lastTrigger = trig > 0.5;
+  }
+  if (shootCooldown > 0) shootCooldown -= dt;
+
+  // enter/exit car via left grip
+  if (lp && lp.buttons[1]?.pressed) {
+    const pPos = new THREE.Vector3();
+    camera.getWorldPosition(pPos);
+    if (!car.driver && pPos.distanceTo(car.mesh.position) < 2.5) car.driver = true;
+    else if (car.driver) car.driver = false;
+  }
+
+  // drive
+  if (car.driver && lp && rp) {
+    car.drive(-(lp.axes[3] || 0), rp.axes[2] || 0);
+  }
+
+  // physics
+  world.step(dt);
+
+  // sync ragdolls
+  for (const r of ragdolls) {
+    for (const k in r.parts) {
+      const p = r.parts[k];
+      p.mesh.position.copy(p.body.position);
+      p.mesh.quaternion.copy(p.body.quaternion);
+    }
+    r.age += dt;
+    if (r.age > 20) { r.destroy(); ragdolls.splice(ragdolls.indexOf(r), 1); }
+  }
+
+  // NPCs
+  npcs.forEach(n => n.update(dt));
+  car.update();
+
+  if (pkgMesh && pkgBody) {
+    pkgMesh.position.copy(pkgBody.position);
+    pkgMesh.quaternion.copy(pkgBody.quaternion);
+  }
+
+  // wanted decay
+  if (wantedLevel > 0) {
+    wantedTimer -= dt;
+    if (wantedTimer <= 0) { wantedLevel--; wantedTimer = WANTED_DECAY; updateHUD(); }
+  }
+
+  // popups
+  for (let i = popups.length - 1; i >= 0; i--) {
+    const p = popups[i];
+    p.life += dt;
+    p.s.position.y += dt * 0.4;
+    p.s.material.opacity = 1 - p.life / p.max;
+    if (p.life >= p.max) {
+      scene.remove(p.s); p.t.dispose(); p.s.material.dispose();
+      popups.splice(i, 1);
+    }
+  }
+
+  // mission
+  const pPos = new THREE.Vector3();
+  camera.getWorldPosition(pPos);
+  if (!carrying && pkgMesh) {
+    const d = Math.hypot(pPos.x - pkgMesh.position.x, pPos.z - pkgMesh.position.z);
+    if (d < 1.5) {
+      carrying = true;
+      world.removeBody(pkgBody); pkgBody = null;
+      scene.remove(pkgMesh); pkgMesh = null;
+      pickupMarker.visible = false;
+      held = new THREE.Mesh(
+        new THREE.BoxGeometry(0.25, 0.25, 0.25),
+        new THREE.MeshStandardMaterial({ color: 0xffcc00, emissive: 0xaa8800 })
+      );
+      held.position.set(0, -0.1, -0.15);
+      controllerR.add(held);
+    }
+  } else if (carrying) {
+    const d = Math.hypot(pPos.x - DELIVER.x, pPos.z - DELIVER.z);
+    if (d < 2) {
+      carrying = false;
+      if (held) { controllerR.remove(held); held = null; }
+      score += 500;
+      wantedLevel = Math.max(0, wantedLevel - 1);
+      updateHUD();
+      spawnPopup(DELIVER.clone().setY(1), 500);
+      setTimeout(() => { spawnPackage(); pickupMarker.visible = true; }, 1500);
+    }
+  }
+
+  renderer.render(scene, camera);
+}
+renderer.setAnimationLoop(animate);
+
+// ---------- XR BUTTON ----------
+document.body.appendChild(XRButton.createButton(renderer, {
+  requiredFeatures: ['local-floor'],
+  optionalFeatures: ['bounded-floor', 'hand-tracking']
+}));
+
+// ---------- RESIZE ----------
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+</script>
+</body>
+</html>
